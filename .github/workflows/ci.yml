@@ -9,23 +9,15 @@ jobs:
   check:
     runs-on: ubuntu-latest
 
-    strategy:
-      matrix:
-        package: [server, client]
-
-    defaults:
-      run:
-        working-directory: ${{ matrix.package }}
-
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
-          cache-dependency-path: ${{ matrix.package }}/package-lock.json
 
+      # Installs every workspace from the root lockfile.
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck

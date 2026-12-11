@@ -1,0 +1,24 @@
+{
+  "name": "@aeustosibrevia/inmemory-db-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "In-memory key-value DB server (WebSocket).",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@aeustosibrevia/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsx watch --conditions=@aeustosibrevia/source src/main.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@aeustosibrevia/inmemory-db-protocol": "^0.1.0"
+  },
+  "license": "ISC"
+}

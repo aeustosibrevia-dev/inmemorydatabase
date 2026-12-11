@@ -1,0 +1,22 @@
+{
+  "name": "@aeustosibrevia/inmemory-db-protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wire protocol types and constants shared by the in-memory DB server and client.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@aeustosibrevia/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}
