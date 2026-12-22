@@ -1,120 +1,127 @@
 import { DEFAULT_LIST_LIMIT } from "@aeustosibrevia/inmemory-db-protocol";
-import type { ErrorBody, CmdResult, JsonValue, ListCmdParams } from "@aeustosibrevia/inmemory-db-protocol";
+import type {
+  CmdResult,
+  Item,
+  JsonValue,
+  KeyCondition,
+  ListCmdParams,
+  ListOrder,
+} from "@aeustosibrevia/inmemory-db-protocol";
+import { err, ok } from "./result.js";
+import type { ErrResult, Result } from "./result.js";
 
-type Result<T> = { readonly ok: true; readonly result: T }
-  | { readonly ok: false; readonly error: ErrorBody };
+export type ListOptions = Omit<ListCmdParams, "name" | "collectionName">;
 
-type ListRecordOptions = Omit<ListCmdParams, "name" | "collectionName">;
-
-type Engine = {
+export type Engine = {
   ping(): Result<CmdResult<"ping">>;
   createCollection(collectionName: string): Result<CmdResult<"create-collection">>;
   listCollections(): Result<CmdResult<"list-collections">>;
   dropCollection(collectionName: string): Result<CmdResult<"drop-collection">>;
-  getRecord(collectionName: string, key: string): Result<CmdResult<"get">>;
-  putRecord(collectionName: string, key: string, value: JsonValue): Result<CmdResult<"put">>;
-  deleteRecord(collectionName: string, key: string): Result<CmdResult<"delete">>;
-  listRecords(collectionName: string, options?: ListRecordOptions): Result<CmdResult<"list">>;
+  get(collectionName: string, key: string): Result<CmdResult<"get">>;
+  put(collectionName: string, key: string, value: JsonValue): Result<CmdResult<"put">>;
+  delete(collectionName: string, key: string): Result<CmdResult<"delete">>;
+  list(collectionName: string, options?: ListOptions): Result<CmdResult<"list">>;
 };
 
-const collectionNotFound = (collectionName: string): ErrorBody => {
-  return { code: "COLLECTION_NOT_FOUND", message: `Collection "${collectionName}" not found` };
+type Collection = Map<string, JsonValue>;
+
+const collectionExists = (collectionName: string): ErrResult =>
+  err("COLLECTION_EXISTS", `Collection "${collectionName}" already exists`);
+
+const collectionNotFound = (collectionName: string): ErrResult =>
+  err("COLLECTION_NOT_FOUND", `Collection "${collectionName}" not found`);
+
+const keyNotFound = (key: string): ErrResult =>
+  err("NOT_FOUND", `Key "${key}" not found`);
+
+const matchesCondition = (key: string, { beginsWith, gt, lt }: KeyCondition): boolean =>
+  (beginsWith === undefined || key.startsWith(beginsWith))
+  && (gt === undefined || key > gt)
+  && (lt === undefined || key < lt);
+
+const isPastCursor = (key: string, cursor: string | undefined, order: ListOrder): boolean =>
+  cursor === undefined || (order === "desc" ? key < cursor : key > cursor);
+
+const compareKeys = (a: string, b: string): number => {
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
 };
 
-const keyNotFound = (key: string): ErrorBody => {
-  return { code: "NOT_FOUND", message: `Key "${key}" not found` };
+const byKey = (order: ListOrder) => (a: Item, b: Item): number =>
+  (order === "desc" ? -1 : 1) * compareKeys(a.key, b.key);
+
+const takePage = (items: readonly Item[], limit: number): CmdResult<"list"> => {
+  const page = items.slice(0, limit).map(({ key, value }) => ({ key, value: structuredClone(value) }));
+  const last = page.at(-1);
+  if (last === undefined || items.length <= limit) {
+    return { items: page };
+  }
+  return { items: page, lastEvaluatedKey: last.key };
 };
 
 export const createEngine = (): Engine => {
-  const collections = new Map<string, Map<string, JsonValue>>();
+  const collections = new Map<string, Collection>();
+
+  const withCollection = <T>(collectionName: string, run: (collection: Collection) => Result<T>): Result<T> => {
+    const collection = collections.get(collectionName);
+    return collection === undefined ? collectionNotFound(collectionName) : run(collection);
+  };
+
   return {
     ping() {
-      return { ok: true, result: "pong" };
+      return ok("pong");
     },
     createCollection(collectionName) {
       if (collections.has(collectionName)) {
-        return { ok: false, error:
-          { code: "COLLECTION_EXISTS", message: `Collection "${collectionName}" already exists` } };
+        return collectionExists(collectionName);
       }
       collections.set(collectionName, new Map());
-      return { ok: true, result: null };
+      return ok(null);
     },
     listCollections() {
-      return { ok: true, result: [...collections.keys()].sort() };
+      return ok([...collections.keys()].sort());
     },
     dropCollection(collectionName) {
-      if (!collections.has(collectionName)) {
-        const error = collectionNotFound(collectionName);
-        return { ok: false, error };
-      }
-      collections.delete(collectionName);
-      return { ok: true, result: null };
+      return withCollection(collectionName, () => {
+        collections.delete(collectionName);
+        return ok(null);
+      });
     },
-    getRecord(collectionName, key) {
-      const collection = collections.get(collectionName);
-      if (collection === undefined) {
-        const error = collectionNotFound(collectionName);
-        return { ok: false, error };
-      }
-      const record = collection.get(key);
-      if (record === undefined) {
-        const error = keyNotFound(key);
-        return { ok: false, error };
-      }
-      return { ok: true, result: record };
+    get(collectionName, key) {
+      return withCollection(collectionName, (collection) => {
+        const value = collection.get(key);
+        return value === undefined ? keyNotFound(key) : ok(structuredClone(value));
+      });
     },
-    putRecord(collectionName, key, value) {
-      const collection = collections.get(collectionName);
-      if (collection === undefined) {
-        const error = collectionNotFound(collectionName);
-        return { ok: false, error };
-      }
-      const created = !collection.has(key);
-      collection.set(key, value);
-      return { ok: true, result: { created } };
+    put(collectionName, key, value) {
+      return withCollection(collectionName, (collection) => {
+        const created = !collection.has(key);
+        collection.set(key, structuredClone(value));
+        return ok({ created });
+      });
     },
-    deleteRecord(collectionName, key) {
-      const collection = collections.get(collectionName);
-      if (collection === undefined) {
-        const error = collectionNotFound(collectionName);
-        return { ok: false, error };
-      }
-      if (!collection.has(key)) {
-        const error = keyNotFound(key);
-        return { ok: false, error };
-      }
-      collection.delete(key);
-      return { ok: true, result: null };
+    delete(collectionName, key) {
+      return withCollection(collectionName, (collection) => {
+        if (!collection.has(key)) {
+          return keyNotFound(key);
+        }
+        collection.delete(key);
+        return ok(null);
+      });
     },
-    listRecords(collectionName, options) {
-      const collection = collections.get(collectionName);
-      if (collection === undefined) {
-        const error = collectionNotFound(collectionName);
-        return { ok: false, error };
-      }
-      const records = [...collection].map(([key, value]) => ({ key, value }));
-
-      const beginsWith = options?.condition?.beginsWith;
-      const gt = options?.condition?.gt;
-      const lt = options?.condition?.lt;
-      const isDesc = options?.order === "desc";
-      const after = options?.lastEvaluatedKey;
-      const limit = options?.limit ?? DEFAULT_LIST_LIMIT;
-
-      const matching = records.filter(r => (beginsWith === undefined || r.key.startsWith(beginsWith))
-        && (gt === undefined || r.key > gt)
-        && (lt === undefined || r.key < lt)
-        && (after === undefined || (isDesc ? r.key < after : r.key > after)));
-      matching.sort((a, b) => (a.key < b.key ? -1 : 1));
-      if (isDesc) {
-        matching.reverse();
-      }
-
-      const items = matching.slice(0, limit);
-      if (matching.length <= limit) {
-        return { ok: true, result: { items } };
-      }
-      return { ok: true, result: { items, lastEvaluatedKey: items.at(-1)?.key } };
+    list(collectionName, { condition = {}, order = "asc", limit = DEFAULT_LIST_LIMIT, lastEvaluatedKey } = {}) {
+      return withCollection(collectionName, (collection) => {
+        const matching = [...collection]
+          .map(([key, value]) => ({ key, value }))
+          .filter(item => matchesCondition(item.key, condition) && isPastCursor(item.key, lastEvaluatedKey, order))
+          .sort(byKey(order));
+        return ok(takePage(matching, limit));
+      });
     },
   };
 };
