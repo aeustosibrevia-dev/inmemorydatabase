@@ -1,48 +1,75 @@
-import type { CmdParams, ErrorBody, ServerMessage } from "@aeustosibrevia/inmemory-db-protocol";
+import type {
+  ClientMessage,
+  CmdParams,
+  ErrorBody,
+  ErrorMessage,
+  ServerMessage,
+} from "@aeustosibrevia/inmemory-db-protocol";
 import { CLIENT_MESSAGE_SCHEMA } from "@aeustosibrevia/inmemory-db-protocol";
+import { z } from "zod";
 import type { Engine } from "./engine.js";
 import type { Result } from "./result.js";
-import { err, ok } from "./result.js";
+
+export type OnError = (error: unknown) => void;
 
 type CmdOutcome<T> =
   | { readonly ok: true; readonly result: T }
   | { readonly ok: false; readonly error: ErrorBody };
 
-const parseJson = (text: string): Result<unknown> => {
+const READABLE_ID_SCHEMA = z.object({ id: z.string().min(1) });
+
+const badMessage = (id: string | null, message: string): ErrorMessage =>
+  ({ type: "error", id, error: { code: "BAD_MESSAGE", message } });
+
+const readableId = (json: unknown): string | null => {
+  const checked = READABLE_ID_SCHEMA.safeParse(json);
+  return checked.success ? checked.data.id : null;
+};
+
+const checkMessage = (json: unknown): ClientMessage | ErrorMessage => {
   try {
-    return ok(JSON.parse(text));
+    const checked = CLIENT_MESSAGE_SCHEMA.safeParse(json);
+    return checked.success ? checked.data : badMessage(readableId(json), z.prettifyError(checked.error));
   } catch {
-    return err("BAD_MESSAGE", "Malformed JSON");
+    return badMessage(readableId(json), "Message could not be checked");
   }
 };
 
-const readableId = (raw: unknown): string | null => {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !("id" in raw)
-    || typeof raw.id !== "string" || raw.id === "") {
-    return null;
+const parseMessage = (text: string): ClientMessage | ErrorMessage => {
+  try {
+    const json: unknown = JSON.parse(text);
+    return checkMessage(json);
+  } catch {
+    return badMessage(null, "Malformed JSON");
   }
-  return raw.id;
 };
 
 const toOutcome = <T>(result: Result<T>): CmdOutcome<T> =>
-  result.status === "ok" ? { ok: true, result: result.value } : { ok: false, error: { code: result.errorCode, message: result.errorMessage } };
+  result.status === "ok"
+    ? { ok: true, result: result.value }
+    : { ok: false, error: { code: result.errorCode, message: result.errorMessage } };
 
 const runCmd = (engine: Engine, id: string, params: CmdParams): ServerMessage => {
   switch (params.name) {
     case "ping":
-      return { type: "cmd-result", id, name: "ping", ...toOutcome(engine.ping()) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.ping()) };
     case "create-collection":
-      return { type: "cmd-result", id, name: "create-collection", ...toOutcome(engine.createCollection(params.collectionName)) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.createCollection(params.collectionName)) };
     case "list-collections":
-      return { type: "cmd-result", id, name: "list-collections", ...toOutcome(engine.listCollections()) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.listCollections()) };
     case "drop-collection":
-      return { type: "cmd-result", id, name: "drop-collection", ...toOutcome(engine.dropCollection(params.collectionName)) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.dropCollection(params.collectionName)) };
     case "get":
-      return { type: "cmd-result", id, name: "get", ...toOutcome(engine.get(params.collectionName, params.key)) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.get(params.collectionName, params.key)) };
     case "put":
-      return { type: "cmd-result", id, name: "put", ...toOutcome(engine.put(params.collectionName, params.key, params.value)) };
+      return {
+        type: "cmd-result",
+        id,
+        name: params.name,
+        ...toOutcome(engine.put(params.collectionName, params.key, params.value)),
+      };
     case "delete":
-      return { type: "cmd-result", id, name: "delete", ...toOutcome(engine.delete(params.collectionName, params.key)) };
+      return { type: "cmd-result", id, name: params.name, ...toOutcome(engine.delete(params.collectionName, params.key)) };
     case "list": {
       const { name, collectionName, ...options } = params;
       return { type: "cmd-result", id, name, ...toOutcome(engine.list(collectionName, options)) };
@@ -50,28 +77,19 @@ const runCmd = (engine: Engine, id: string, params: CmdParams): ServerMessage =>
   }
 };
 
-export const createDispatcher = (engine: Engine) => (text: string): ServerMessage => {
-  const parsed = parseJson(text);
+export const createDispatcher = (engine: Engine, onError: OnError) => (text: string): ServerMessage => {
+  const message = parseMessage(text);
 
-  if (parsed.status === "err") {
-    return { type: "error", id: null, error: { code: parsed.errorCode, message: parsed.errorMessage } };
+  if (message.type === "error") {
+    return message;
   }
 
-  const checked = CLIENT_MESSAGE_SCHEMA.safeParse(parsed.value);
-
-  if (!checked.success) {
-    return {
-      type: "error",
-      id: readableId(parsed.value),
-      error: { code: "BAD_MESSAGE", message: "Invalid input" },
-    };
-  }
-
-  const { params, id } = checked.data;
+  const { id, params } = message;
 
   try {
     return runCmd(engine, id, params);
-  } catch {
+  } catch (error) {
+    onError(error);
     return {
       type: "cmd-result",
       id,

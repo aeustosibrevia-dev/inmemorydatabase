@@ -85,6 +85,7 @@ describe("engine", () => {
   describe("ping", () => {
     it("answers pong", () => {
       const engine = createEngine();
+
       expect(engine.ping()).toStrictEqual({ status: "ok", value: "pong" });
     });
   });

@@ -1,9 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { CmdName, CmdParams, ErrorCode } from "@aeustosibrevia/inmemory-db-protocol";
 import { SERVER_MESSAGE_SCHEMA } from "@aeustosibrevia/inmemory-db-protocol";
+import type { OnError } from "../src/dispatcher.js";
+import { createDispatcher } from "../src/dispatcher.js";
 import type { Engine } from "../src/engine.js";
 import { createEngine } from "../src/engine.js";
-import { createDispatcher } from "../src/dispatcher.js";
+
+const COLLECTION_NAME = "test";
 
 const MALFORMED_JSON_CASES = [
   { title: "unclosed object", text: "{not json" },
@@ -19,11 +22,11 @@ const INVALID_MESSAGE_WITH_READABLE_ID_CASES = [
   { title: "extra field in params", message: { type: "cmd", id: "7", params: { name: "ping", extra: 1 } } },
   {
     title: "params without required key",
-    message: { type: "cmd", id: "7", params: { name: "get", collectionName: "test" } },
+    message: { type: "cmd", id: "7", params: { name: "get", collectionName: COLLECTION_NAME } },
   },
   {
     title: "limit above maximum",
-    message: { type: "cmd", id: "7", params: { name: "list", collectionName: "test", limit: 1001 } },
+    message: { type: "cmd", id: "7", params: { name: "list", collectionName: COLLECTION_NAME, limit: 1001 } },
   },
 ];
 
@@ -37,50 +40,58 @@ const INVALID_MESSAGE_WITHOUT_READABLE_ID_CASES = [
   { title: "array instead of object", message: ["7"] },
 ];
 
-const ALL_CMD_PARAMS: readonly CmdParams[] = [
-  { name: "ping" },
-  { name: "create-collection", collectionName: "test" },
-  { name: "drop-collection", collectionName: "test" },
-  { name: "list-collections" },
-  { name: "get", collectionName: "test", key: "ann" },
-  { name: "put", collectionName: "test", key: "ann", value: 1 },
-  { name: "delete", collectionName: "test", key: "ann" },
-  { name: "list", collectionName: "test" },
-];
+const PARAMS_BY_CMD: { readonly [N in CmdName]: Extract<CmdParams, { readonly name: N }> } = {
+  ping: { name: "ping" },
+  "create-collection": { name: "create-collection", collectionName: COLLECTION_NAME },
+  "drop-collection": { name: "drop-collection", collectionName: COLLECTION_NAME },
+  "list-collections": { name: "list-collections" },
+  get: { name: "get", collectionName: COLLECTION_NAME, key: "ann" },
+  put: { name: "put", collectionName: COLLECTION_NAME, key: "ann", value: 1 },
+  delete: { name: "delete", collectionName: COLLECTION_NAME, key: "ann" },
+  list: { name: "list", collectionName: COLLECTION_NAME },
+};
 
-const COLLECTION_NAME = "test";
+const NESTING_DEPTH = 3000;
+
+const ENGINE_ERROR = new Error("boom");
+
+const throwEngineError = (): never => {
+  throw ENGINE_ERROR;
+};
 
 const THROWING_ENGINE: Engine = {
   ping() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   createCollection() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   listCollections() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   dropCollection() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   get() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   put() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   delete() {
-    throw new Error("boom");
+    return throwEngineError();
   },
   list() {
-    throw new Error("boom");
+    return throwEngineError();
   },
 };
 
 const cmdText = (id: string, params: CmdParams): string => JSON.stringify({ type: "cmd", id, params });
 
-const createTestDispatch = (engine: Engine = createEngine()) => {
-  const dispatch = createDispatcher(engine);
+const ignoreError: OnError = () => undefined;
+
+const createTestDispatch = (engine: Engine = createEngine(), onError: OnError = ignoreError) => {
+  const dispatch = createDispatcher(engine, onError);
 
   return (text: string) => SERVER_MESSAGE_SCHEMA.parse(dispatch(text));
 };
@@ -98,6 +109,7 @@ describe("dispatcher", () => {
   describe("ping", () => {
     it("answers pong", () => {
       const dispatch = createTestDispatch();
+
       expect(dispatch(cmdText("abc", { name: "ping" }))).toStrictEqual({
         type: "cmd-result",
         id: "abc",
@@ -199,6 +211,19 @@ describe("dispatcher", () => {
   });
 
   describe("get", () => {
+    it("returns value of existing key", () => {
+      const dispatch = createDispatchWithCollection();
+      dispatch(cmdText("1", { name: "put", collectionName: COLLECTION_NAME, key: "ann", value: { age: 31 } }));
+
+      expect(dispatch(cmdText("2", { name: "get", collectionName: COLLECTION_NAME, key: "ann" }))).toStrictEqual({
+        type: "cmd-result",
+        id: "2",
+        name: "get",
+        ok: true,
+        result: { age: 31 },
+      });
+    });
+
     it("fails with NOT_FOUND when key is missing", () => {
       const dispatch = createDispatchWithCollection();
 
@@ -235,6 +260,13 @@ describe("dispatcher", () => {
 
       expect(dispatch(cmdText("1", { name: "delete", collectionName: COLLECTION_NAME, key: "ann" })))
         .toStrictEqual(failure("1", "delete", "NOT_FOUND"));
+    });
+
+    it("fails with COLLECTION_NOT_FOUND when collection is missing", () => {
+      const dispatch = createTestDispatch();
+
+      expect(dispatch(cmdText("1", { name: "delete", collectionName: COLLECTION_NAME, key: "ann" })))
+        .toStrictEqual(failure("1", "delete", "COLLECTION_NOT_FOUND"));
     });
   });
 
@@ -316,13 +348,45 @@ describe("dispatcher", () => {
         error: { code: "BAD_MESSAGE", message: expect.any(String) },
       });
     });
+
+    it("names the wrong field in the error message", () => {
+      const dispatch = createTestDispatch();
+      const message = { type: "cmd", id: "7", params: { name: "get", collectionName: COLLECTION_NAME } };
+
+      expect(dispatch(JSON.stringify(message))).toStrictEqual({
+        type: "error",
+        id: "7",
+        error: { code: "BAD_MESSAGE", message: expect.stringContaining("params.key") },
+      });
+    });
+
+    it("rejects value nested too deep to check with BAD_MESSAGE and its id", () => {
+      const dispatch = createTestDispatch();
+      const value = `${"[".repeat(NESTING_DEPTH)}${"]".repeat(NESTING_DEPTH)}`;
+      const text = `{"type":"cmd","id":"7","params":{"name":"put","collectionName":"${COLLECTION_NAME}","key":"ann","value":${value}}}`;
+
+      expect(dispatch(text)).toStrictEqual({
+        type: "error",
+        id: "7",
+        error: { code: "BAD_MESSAGE", message: expect.any(String) },
+      });
+    });
   });
 
   describe("engine that throws", () => {
-    it.each(ALL_CMD_PARAMS)("answers $name with INTERNAL", (params) => {
+    it.each(Object.values(PARAMS_BY_CMD))("answers $name with INTERNAL", (params) => {
       const dispatch = createTestDispatch(THROWING_ENGINE);
 
       expect(dispatch(cmdText("1", params))).toStrictEqual(failure("1", params.name, "INTERNAL"));
+    });
+
+    it("reports thrown error to onError", () => {
+      const onError = vi.fn<OnError>();
+      const dispatch = createTestDispatch(THROWING_ENGINE, onError);
+
+      dispatch(cmdText("1", { name: "ping" }));
+
+      expect(onError).toHaveBeenCalledExactlyOnceWith(ENGINE_ERROR);
     });
   });
 });
